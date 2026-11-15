@@ -101,6 +101,57 @@ reserve_range(void)
    return false;
 }
 
+/* Direct memory is handed out in physically contiguous pieces, and a long
+ * session leaves the pool in hundreds of them: a title with 913 MiB free in
+ * 281 pieces, the largest 48 MiB, was refused every block past that and its
+ * shader translations ended in std::bad_alloc. When no one piece is long
+ * enough, the span is mapped from pieces of an arena's granularity, each a
+ * segment of its own next to the last: what the arena's own 2 MiB growth
+ * leaves, so heap_unmap_locked returns the span whole or from any 2 MiB
+ * boundary a trim asks for, as it does for those. */
+#define HEAP_PIECE ((size_t)2 << 20)
+
+static void *
+heap_map_pieces_locked(unsigned slot, size_t offset, size_t bytes)
+{
+   const unsigned first = slot;
+   size_t done = 0;
+   while (done < bytes && segment_count < HEAP_MAX_SEGMENTS) {
+      const size_t piece = bytes - done < HEAP_PIECE ? bytes - done : HEAP_PIECE;
+      int64_t start = -1;
+      if (ps5p_allocate_direct(piece, &start) != 0)
+         break;
+      void *const at = (void *)(range_base + offset + done);
+      void *mapped = at;
+      if (sceKernelMapDirectMemory(&mapped, piece, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start, HEAP_UNIT) != 0 ||
+          mapped != at) {
+         sceKernelReleaseDirectMemory(start, piece);
+         break;
+      }
+      memmove(&segments[slot + 1], &segments[slot], (segment_count - slot) * sizeof(segments[0]));
+      segments[slot] = (struct heap_segment){.offset = offset + done, .bytes = piece, .direct_start = start};
+      slot++;
+      segment_count++;
+      mapped_bytes += piece;
+      done += piece;
+   }
+   if (done == bytes) {
+      if (mapped_bytes > peak_bytes)
+         peak_bytes = mapped_bytes;
+      return (void *)(range_base + offset);
+   }
+   for (unsigned i = first; i < slot; i++) {
+      void *at = (void *)(range_base + segments[i].offset);
+      sceKernelMunmap(at, segments[i].bytes);
+      sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
+      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
+      mapped_bytes -= segments[i].bytes;
+   }
+   memmove(&segments[first], &segments[slot], (segment_count - slot) * sizeof(segments[0]));
+   segment_count -= slot - first;
+   return (void *)-1;
+}
+
 static void *
 heap_map_locked(size_t bytes)
 {
@@ -120,7 +171,7 @@ heap_map_locked(size_t bytes)
 
    int64_t start = -1;
    if (ps5p_allocate_direct(bytes, &start) != 0)
-      return (void *)-1;
+      return bytes > HEAP_PIECE ? heap_map_pieces_locked(slot, offset, bytes) : (void *)-1;
    void *const at = (void *)(range_base + offset);
    void *mapped = at;
    if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,

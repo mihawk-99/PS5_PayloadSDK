@@ -1774,6 +1774,49 @@ test_heap(void)
    for (int i = 0; i < BURST; i += 32)
       __wrap_free(burst[i]);
 
+   /* A fragmented pool: with no piece of direct memory past 8 MiB, a 100 MiB
+    * block is mapped from several, written end to end, and returned whole. */
+   ps5_heap_trim();
+   ps5_heap_stats(&stats);
+   const unsigned whole_segments = stats.segments;
+   const size_t whole_mapped = stats.mapped_bytes;
+   const unsigned long long whole_fallbacks = stats.libc_fallbacks;
+   const long long whole_allocations = host_direct_allocations();
+   host_direct_piece_limit((size_t)8 << 20);
+   unsigned char *pieced = __wrap_malloc((size_t)100 << 20);
+   ps5_heap_stats(&stats);
+   check(pieced && ps5_heap_owns(pieced) && stats.libc_fallbacks == whole_fallbacks,
+         "heap: a block longer than any free piece of direct memory is still the heap's");
+   check(stats.segments >= whole_segments + 13 && stats.mapped_bytes >= whole_mapped + ((size_t)100 << 20),
+         "heap: it is mapped from several pieces");
+   bool pieced_holds = pieced != NULL;
+   if (pieced) {
+      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
+         pieced[at] = (unsigned char)(at >> 12);
+      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
+         pieced_holds &= pieced[at] == (unsigned char)(at >> 12);
+   }
+   check(pieced_holds, "heap: the pieces are one block, end to end");
+   __wrap_free(pieced);
+   ps5_heap_stats(&stats);
+   check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
+            host_direct_allocations() == whole_allocations,
+         "heap: freeing it returns every piece");
+   /* And when a piece fails part way, the pieces before it go back: the
+    * allocator asks again and is served, and once that block is freed and
+    * trimmed nothing of either try is left. */
+   host_fail(HOST_CALL_MAP, 3);
+   void *again = __wrap_malloc((size_t)100 << 20);
+   host_fail(HOST_CALL_NONE, 0);
+   check(again && ps5_heap_owns(again), "heap: a piece that fails to map is tried again");
+   __wrap_free(again);
+   ps5_heap_trim();
+   ps5_heap_stats(&stats);
+   check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
+            host_direct_allocations() == whole_allocations,
+         "heap: a block that failed part way leaves no piece behind");
+   host_direct_piece_limit(0);
+
    /* libc's blocks stay libc's. */
    char *foreign = strdup("libc's own");
    check(foreign && !ps5_heap_owns(foreign), "heap: a libc block is not the heap's");
