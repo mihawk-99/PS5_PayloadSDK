@@ -1797,6 +1797,24 @@ test_heap(void)
          pieced_holds &= pieced[at] == (unsigned char)(at >> 12);
    }
    check(pieced_holds, "heap: the pieces are one block, end to end");
+   /* What is mapped while the block lives lies clear of its pieces. They sit
+    * with no gap between them, and a mapping placed as if each had one after
+    * it landed on the next piece: a title's shader translations found zeros
+    * where their own 68 MiB pools had been written. */
+   void *beside[96];
+   for (unsigned i = 0; i < 96; i++) {
+      beside[i] = __wrap_malloc((size_t)3 << 19);
+      if (beside[i])
+         memset(beside[i], 0xa5, (size_t)3 << 19);
+   }
+   bool pieced_kept = pieced != NULL;
+   if (pieced)
+      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
+         pieced_kept &= pieced[at] == (unsigned char)(at >> 12);
+   check(pieced_kept, "heap: what is mapped beside a pieced block leaves it as written");
+   for (unsigned i = 0; i < 96; i++)
+      __wrap_free(beside[i]);
+   ps5_heap_trim();
    __wrap_free(pieced);
    ps5_heap_stats(&stats);
    check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&

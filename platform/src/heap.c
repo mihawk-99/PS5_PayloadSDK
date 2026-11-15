@@ -162,7 +162,10 @@ heap_map_locked(size_t bytes)
    unsigned slot = 0;
    size_t offset = 0;
    for (; slot < segment_count; slot++) {
-      if (segments[slot].offset - offset >= bytes + HEAP_GAP)
+      /* A block mapped from pieces has them back to back, the next piece
+       * before the gap its neighbour would leave: no room there, not the
+       * whole range. */
+      if (segments[slot].offset >= offset && segments[slot].offset - offset >= bytes + HEAP_GAP)
          break;
       offset = segments[slot].offset + segments[slot].bytes + HEAP_GAP;
    }
