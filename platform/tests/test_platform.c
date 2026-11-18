@@ -1678,6 +1678,25 @@ heap_taker(void *opaque)
    return intact ? (void *)1 : NULL;
 }
 
+/* Two places that allocate, told apart by the sampling (test_heap). */
+static __attribute__((noinline)) void *
+sample_site_kept(size_t bytes)
+{
+   unsigned char *const block = __wrap_malloc(bytes);
+   if (block)
+      block[0] = 1;
+   return block;
+}
+
+static __attribute__((noinline)) void *
+sample_site_gone(size_t bytes)
+{
+   unsigned char *const block = __wrap_malloc(bytes);
+   if (block)
+      block[0] = 2;
+   return block;
+}
+
 static void
 test_heap(void)
 {
@@ -1833,6 +1852,42 @@ test_heap(void)
    check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
             host_direct_allocations() == whole_allocations,
          "heap: a block that failed part way leaves no piece behind");
+
+   /* The sampling: of two places that allocate the same, the one whose blocks
+    * are freed leaves nothing, and the other is held to account for what it
+    * holds, under its own stack. */
+   enum { SAMPLED = 256, SAMPLED_BYTES = 64 << 10 };
+   static void *sample_kept[SAMPLED], *sample_gone[SAMPLED];
+   struct ps5_heap_sample_group sample_groups[4];
+   struct ps5_heap_sample_totals sample_totals;
+   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0 && sample_totals.samples == 0, "heap: nothing is sampled until asked");
+   check(ps5_heap_sample_start(4096), "heap: the sampling starts");
+   for (unsigned i = 0; i < SAMPLED; i++) {
+      sample_kept[i] = sample_site_kept(SAMPLED_BYTES);
+      sample_gone[i] = sample_site_gone(SAMPLED_BYTES);
+   }
+   unsigned sample_got = ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
+   check(sample_got == 2 && sample_totals.groups == 2 && sample_totals.samples == 2 * SAMPLED && sample_totals.dropped == 0,
+         "heap: two places that allocate are two stacks");
+   for (unsigned i = 0; i < SAMPLED; i++)
+      __wrap_free(sample_gone[i]);
+   sample_got = ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
+   const size_t sample_held = (size_t)SAMPLED * SAMPLED_BYTES;
+   check(sample_got == 1 && sample_groups[0].samples == SAMPLED && sample_groups[0].depth >= 2 && sample_groups[0].bytes == sample_totals.bytes &&
+            sample_totals.bytes >= sample_held && sample_totals.bytes < sample_held + sample_held / 8,
+         "heap: the sample holds what is live, under the stack that asked for it");
+   sample_kept[0] = __wrap_realloc(sample_kept[0], (size_t)1 << 20);
+   ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
+   check(sample_totals.bytes >= sample_held - SAMPLED_BYTES + ((size_t)1 << 20) && sample_totals.bytes < sample_held + ((size_t)1 << 20) + sample_held / 8,
+         "heap: a block that grew is sampled at its new size");
+   for (unsigned i = 0; i < SAMPLED; i++)
+      __wrap_free(sample_kept[i]);
+   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0 && sample_totals.bytes == 0 && sample_totals.samples == 0,
+         "heap: a freed block leaves the sample");
+   ps5_heap_sample_stop();
+   void *sample_after = sample_site_kept(SAMPLED_BYTES);
+   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0, "heap: nothing is sampled once stopped");
+   __wrap_free(sample_after);
    host_direct_piece_limit(0);
 
    /* libc's blocks stay libc's. */
