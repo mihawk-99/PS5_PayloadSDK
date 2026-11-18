@@ -100,6 +100,16 @@ size_t ps5_heap_usable_size(const void *pointer);
 /* Whether a pointer is the heap's. */
 bool ps5_heap_owns(const void *pointer);
 
+/* Blocks of `bytes` or more are served from arenas of their own (0, the
+ * default: from the thread's arena, like the rest). An arena gives a segment
+ * back only when nothing is left in it, so a small block that stays holds
+ * the room of every large one freed beside it: a title that let go of 300 MiB
+ * of shader modules kept 730 MiB mapped for 368 MiB in use. Apart, the large
+ * blocks' segments empty when they go. Blocks made before the call stay
+ * where they are. */
+#define PS5_HEAP_LARGE 1
+void ps5_heap_large_from(size_t bytes);
+
 /* Which code holds the heap's blocks. One block in each `every` bytes handed
  * out is recorded with the stack that asked for it, and forgotten when it is
  * freed: what is recorded at a moment is a sample of what is live at that

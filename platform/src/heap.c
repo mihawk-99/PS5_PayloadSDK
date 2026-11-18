@@ -82,11 +82,18 @@ static uintptr_t range_base;
 static size_t range_bytes;
 
 #define HEAP_ARENAS 8
+/* After the threads' arenas: the large blocks', when ps5_heap_large_from
+ * names a size. Two, so that two threads making large blocks at once do not
+ * always wait on each other. */
+#define HEAP_LARGE_ARENAS 2
+#define HEAP_ALL_ARENAS (HEAP_ARENAS + HEAP_LARGE_ARENAS)
 
 /* 0 none, 1 in progress, 2 ready, 3 refused. */
 static int range_state;
-static mspace arenas[HEAP_ARENAS];
-static int arena_states[HEAP_ARENAS];
+static mspace arenas[HEAP_ALL_ARENAS];
+static int arena_states[HEAP_ALL_ARENAS];
+/* 0: no arena of their own. */
+static size_t large_from;
 static unsigned arena_next;
 static pthread_key_t arena_key;
 static pthread_once_t arena_key_once = PTHREAD_ONCE_INIT;
@@ -299,9 +306,10 @@ make_arena_key(void)
 
 /* The calling thread's arena: given at its first allocation (the key's
  * values are the arena's index plus one), made when first given. An arena
- * that cannot be made leaves its threads the first one. */
+ * that cannot be made leaves its threads the first one. A large block goes
+ * to one of the large blocks' arenas, by the thread's slot. */
 static mspace
-title_heap(void)
+title_heap(size_t bytes)
 {
    if (!once(&range_state, make_range, NULL))
       return NULL;
@@ -310,6 +318,12 @@ title_heap(void)
    if (slot == 0) {
       slot = __atomic_fetch_add(&arena_next, 1, __ATOMIC_RELAXED) % HEAP_ARENAS + 1;
       pthread_setspecific(arena_key, (void *)slot);
+   }
+   const size_t large = __atomic_load_n(&large_from, __ATOMIC_RELAXED);
+   if (large != 0 && bytes >= large) {
+      const mspace apart = arena(HEAP_ARENAS + ((unsigned)slot - 1) % HEAP_LARGE_ARENAS);
+      if (apart)
+         return apart;
    }
    const mspace space = arena((unsigned)slot - 1);
    return space || slot == 1 ? space : arena(0);
@@ -345,7 +359,7 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
       stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
    stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
    stats->in_use_bytes = 0;
-   for (unsigned i = 0; i < HEAP_ARENAS; i++)
+   for (unsigned i = 0; i < HEAP_ALL_ARENAS; i++)
       if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
          stats->in_use_bytes += ps5p_mspace_in_use(arenas[i]);
 }
@@ -353,9 +367,15 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
 void
 ps5_heap_trim(void)
 {
-   for (unsigned i = 0; i < HEAP_ARENAS; i++)
+   for (unsigned i = 0; i < HEAP_ALL_ARENAS; i++)
       if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
          ps5p_mspace_trim(arenas[i]);
+}
+
+void
+ps5_heap_large_from(size_t bytes)
+{
+   __atomic_store_n(&large_from, bytes, __ATOMIC_RELAXED);
 }
 
 void
@@ -610,21 +630,22 @@ ps5_heap_sample_groups(struct ps5_heap_sample_group *groups, unsigned most, stru
 void *
 ps5_heap_malloc(size_t bytes)
 {
-   const mspace space = title_heap();
+   const mspace space = title_heap(bytes);
    return space ? sample_made(mspace_malloc(space, bytes), bytes) : NULL;
 }
 
 void *
 ps5_heap_calloc(size_t count, size_t bytes)
 {
-   const mspace space = title_heap();
+   /* (a product that overflows is refused by the arena, whichever it is) */
+   const mspace space = title_heap(bytes != 0 && count > SIZE_MAX / bytes ? SIZE_MAX : count * bytes);
    return space ? sample_made(mspace_calloc(space, count, bytes), count * bytes) : NULL;
 }
 
 void *
 ps5_heap_memalign(size_t alignment, size_t bytes)
 {
-   const mspace space = title_heap();
+   const mspace space = title_heap(bytes);
    return space ? sample_made(mspace_memalign(space, alignment, bytes), bytes) : NULL;
 }
 

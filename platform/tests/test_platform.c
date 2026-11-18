@@ -1853,6 +1853,57 @@ test_heap(void)
             host_direct_allocations() == whole_allocations,
          "heap: a block that failed part way leaves no piece behind");
 
+   /* Large blocks apart. Together, a small block that stays between two large
+    * ones holds their segment when they are freed (48 KiB here: under the line,
+    * and too many for the holes other checks left); with the large ones in
+    * arenas of their own their segments empty and go back. */
+   enum { MIXED = 192, MIXED_LARGE = 256 << 10, MIXED_SMALL = 48 << 10 };
+   static void *mixed_large[MIXED], *mixed_small[MIXED];
+   size_t mixed_held[2];
+   for (unsigned round = 0; round < 2; round++) {
+      ps5_heap_large_from(round == 0 ? 0 : (size_t)64 << 10);
+      ps5_heap_trim();
+      ps5_heap_stats(&stats);
+      const size_t mixed_before = stats.mapped_bytes;
+      bool mixed_made = true;
+      for (unsigned i = 0; i < MIXED; i++) {
+         mixed_large[i] = __wrap_malloc(MIXED_LARGE);
+         mixed_small[i] = __wrap_malloc(MIXED_SMALL);
+         mixed_made &= mixed_large[i] && mixed_small[i] && ps5_heap_owns(mixed_large[i]);
+         if (mixed_large[i])
+            memset(mixed_large[i], 0x5a, MIXED_LARGE);
+      }
+      check(mixed_made, "heap: large and small blocks are made, apart or together");
+      for (unsigned i = 0; i < MIXED; i++)
+         __wrap_free(mixed_large[i]);
+      ps5_heap_trim();
+      ps5_heap_stats(&stats);
+      mixed_held[round] = stats.mapped_bytes > mixed_before ? stats.mapped_bytes - mixed_before : 0;
+      for (unsigned i = 0; i < MIXED; i++)
+         __wrap_free(mixed_small[i]);
+   }
+   check(mixed_held[0] >= (size_t)MIXED * MIXED_LARGE / 2,
+         "heap: together, the small blocks that stay hold the large ones' room");
+   /* (apart, what is still mapped is the small blocks' own: 192 of 48 KiB) */
+   check(mixed_held[1] <= ((size_t)14 << 20), "heap: apart, the large blocks' room goes back when they are freed");
+   /* A block that grows past the line, or shrinks under it, is its own arena's
+    * to resize and free. */
+   unsigned char *mixed_grown = __wrap_malloc(64);
+   if (mixed_grown)
+      memset(mixed_grown, 0x33, 64);
+   mixed_grown = __wrap_realloc(mixed_grown, (size_t)1 << 20);
+   check(mixed_grown && mixed_grown[0] == 0x33 && mixed_grown[63] == 0x33, "heap: a small block grows past the large line");
+   unsigned char *mixed_shrunk = __wrap_calloc(1, (size_t)1 << 20);
+   check(mixed_shrunk && mixed_shrunk[0] == 0 && mixed_shrunk[((size_t)1 << 20) - 1] == 0, "heap: a large block is zeroed");
+   if (mixed_shrunk)
+      mixed_shrunk[0] = 0x44;
+   mixed_shrunk = __wrap_realloc(mixed_shrunk, 64);
+   check(mixed_shrunk && mixed_shrunk[0] == 0x44, "heap: a large block shrinks under the line");
+   __wrap_free(mixed_grown);
+   __wrap_free(mixed_shrunk);
+   ps5_heap_large_from(0);
+   ps5_heap_trim();
+
    /* The sampling: of two places that allocate the same, the one whose blocks
     * are freed leaves nothing, and the other is held to account for what it
     * holds, under its own stack. */
