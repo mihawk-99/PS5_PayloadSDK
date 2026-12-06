@@ -104,12 +104,26 @@ host_payload_mode(bool on)
    pthread_mutex_unlock(&lock);
 }
 
+/* A fragmented pool without filling 16 GiB to make one: no piece longer than
+ * this is found or given (0: no limit). */
+static size_t piece_limit;
+
+void
+host_direct_piece_limit(size_t bytes)
+{
+   pthread_mutex_lock(&lock);
+   piece_limit = bytes;
+   pthread_mutex_unlock(&lock);
+}
+
 static int32_t
 allocate_direct(int64_t search_start, int64_t search_end, size_t length, size_t alignment,
                 int64_t *physical_start)
 {
    if (failing(HOST_CALL_ALLOCATE))
       return FAILED;
+   if (piece_limit && length > piece_limit)
+      return (int32_t)0x8002000c;
    if (length == 0 || length % UNIT != 0 || alignment % UNIT != 0 || search_end <= search_start)
       return (int32_t)0x80020016;
    pthread_mutex_lock(&lock);
@@ -199,6 +213,8 @@ sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, siz
    pthread_mutex_unlock(&lock);
    *physical_start = best_start * UNIT;
    *available = (size_t)(best * UNIT);
+   if (piece_limit && *available > piece_limit)
+      *available = piece_limit;
    return 0;
 }
 

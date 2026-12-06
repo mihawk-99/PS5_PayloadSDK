@@ -1678,6 +1678,25 @@ heap_taker(void *opaque)
    return intact ? (void *)1 : NULL;
 }
 
+/* Two places that allocate, told apart by the sampling (test_heap). */
+static __attribute__((noinline)) void *
+sample_site_kept(size_t bytes)
+{
+   unsigned char *const block = __wrap_malloc(bytes);
+   if (block)
+      block[0] = 1;
+   return block;
+}
+
+static __attribute__((noinline)) void *
+sample_site_gone(size_t bytes)
+{
+   unsigned char *const block = __wrap_malloc(bytes);
+   if (block)
+      block[0] = 2;
+   return block;
+}
+
 static void
 test_heap(void)
 {
@@ -1773,6 +1792,154 @@ test_heap(void)
          "heap: the blocks kept are still counted in use");
    for (int i = 0; i < BURST; i += 32)
       __wrap_free(burst[i]);
+
+   /* A fragmented pool: with no piece of direct memory past 8 MiB, a 100 MiB
+    * block is mapped from several, written end to end, and returned whole. */
+   ps5_heap_trim();
+   ps5_heap_stats(&stats);
+   const unsigned whole_segments = stats.segments;
+   const size_t whole_mapped = stats.mapped_bytes;
+   const unsigned long long whole_fallbacks = stats.libc_fallbacks;
+   const long long whole_allocations = host_direct_allocations();
+   host_direct_piece_limit((size_t)8 << 20);
+   unsigned char *pieced = __wrap_malloc((size_t)100 << 20);
+   ps5_heap_stats(&stats);
+   check(pieced && ps5_heap_owns(pieced) && stats.libc_fallbacks == whole_fallbacks,
+         "heap: a block longer than any free piece of direct memory is still the heap's");
+   check(stats.segments >= whole_segments + 13 && stats.mapped_bytes >= whole_mapped + ((size_t)100 << 20),
+         "heap: it is mapped from several pieces");
+   bool pieced_holds = pieced != NULL;
+   if (pieced) {
+      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
+         pieced[at] = (unsigned char)(at >> 12);
+      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
+         pieced_holds &= pieced[at] == (unsigned char)(at >> 12);
+   }
+   check(pieced_holds, "heap: the pieces are one block, end to end");
+   /* What is mapped while the block lives lies clear of its pieces. They sit
+    * with no gap between them, and a mapping placed as if each had one after
+    * it landed on the next piece: a title's shader translations found zeros
+    * where their own 68 MiB pools had been written. */
+   void *beside[96];
+   for (unsigned i = 0; i < 96; i++) {
+      beside[i] = __wrap_malloc((size_t)3 << 19);
+      if (beside[i])
+         memset(beside[i], 0xa5, (size_t)3 << 19);
+   }
+   bool pieced_kept = pieced != NULL;
+   if (pieced)
+      for (size_t at = 0; at < ((size_t)100 << 20); at += 4096)
+         pieced_kept &= pieced[at] == (unsigned char)(at >> 12);
+   check(pieced_kept, "heap: what is mapped beside a pieced block leaves it as written");
+   for (unsigned i = 0; i < 96; i++)
+      __wrap_free(beside[i]);
+   ps5_heap_trim();
+   __wrap_free(pieced);
+   ps5_heap_stats(&stats);
+   check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
+            host_direct_allocations() == whole_allocations,
+         "heap: freeing it returns every piece");
+   /* And when a piece fails part way, the pieces before it go back: the
+    * allocator asks again and is served, and once that block is freed and
+    * trimmed nothing of either try is left. */
+   host_fail(HOST_CALL_MAP, 3);
+   void *again = __wrap_malloc((size_t)100 << 20);
+   host_fail(HOST_CALL_NONE, 0);
+   check(again && ps5_heap_owns(again), "heap: a piece that fails to map is tried again");
+   __wrap_free(again);
+   ps5_heap_trim();
+   ps5_heap_stats(&stats);
+   check(stats.segments == whole_segments && stats.mapped_bytes == whole_mapped &&
+            host_direct_allocations() == whole_allocations,
+         "heap: a block that failed part way leaves no piece behind");
+
+   /* Large blocks apart. Together, a small block that stays between two large
+    * ones holds their segment when they are freed (48 KiB here: under the line,
+    * and too many for the holes other checks left); with the large ones in
+    * arenas of their own their segments empty and go back. */
+   enum { MIXED = 192, MIXED_LARGE = 256 << 10, MIXED_SMALL = 48 << 10 };
+   static void *mixed_large[MIXED], *mixed_small[MIXED];
+   size_t mixed_held[2];
+   for (unsigned round = 0; round < 2; round++) {
+      ps5_heap_large_from(round == 0 ? 0 : (size_t)64 << 10);
+      ps5_heap_trim();
+      ps5_heap_stats(&stats);
+      const size_t mixed_before = stats.mapped_bytes;
+      bool mixed_made = true;
+      for (unsigned i = 0; i < MIXED; i++) {
+         mixed_large[i] = __wrap_malloc(MIXED_LARGE);
+         mixed_small[i] = __wrap_malloc(MIXED_SMALL);
+         mixed_made &= mixed_large[i] && mixed_small[i] && ps5_heap_owns(mixed_large[i]);
+         if (mixed_large[i])
+            memset(mixed_large[i], 0x5a, MIXED_LARGE);
+      }
+      check(mixed_made, "heap: large and small blocks are made, apart or together");
+      for (unsigned i = 0; i < MIXED; i++)
+         __wrap_free(mixed_large[i]);
+      ps5_heap_trim();
+      ps5_heap_stats(&stats);
+      mixed_held[round] = stats.mapped_bytes > mixed_before ? stats.mapped_bytes - mixed_before : 0;
+      for (unsigned i = 0; i < MIXED; i++)
+         __wrap_free(mixed_small[i]);
+   }
+   check(mixed_held[0] >= (size_t)MIXED * MIXED_LARGE / 2,
+         "heap: together, the small blocks that stay hold the large ones' room");
+   /* (apart, what is still mapped is the small blocks' own: 192 of 48 KiB) */
+   check(mixed_held[1] <= ((size_t)14 << 20), "heap: apart, the large blocks' room goes back when they are freed");
+   /* A block that grows past the line, or shrinks under it, is its own arena's
+    * to resize and free. */
+   unsigned char *mixed_grown = __wrap_malloc(64);
+   if (mixed_grown)
+      memset(mixed_grown, 0x33, 64);
+   mixed_grown = __wrap_realloc(mixed_grown, (size_t)1 << 20);
+   check(mixed_grown && mixed_grown[0] == 0x33 && mixed_grown[63] == 0x33, "heap: a small block grows past the large line");
+   unsigned char *mixed_shrunk = __wrap_calloc(1, (size_t)1 << 20);
+   check(mixed_shrunk && mixed_shrunk[0] == 0 && mixed_shrunk[((size_t)1 << 20) - 1] == 0, "heap: a large block is zeroed");
+   if (mixed_shrunk)
+      mixed_shrunk[0] = 0x44;
+   mixed_shrunk = __wrap_realloc(mixed_shrunk, 64);
+   check(mixed_shrunk && mixed_shrunk[0] == 0x44, "heap: a large block shrinks under the line");
+   __wrap_free(mixed_grown);
+   __wrap_free(mixed_shrunk);
+   ps5_heap_large_from(0);
+   ps5_heap_trim();
+
+   /* The sampling: of two places that allocate the same, the one whose blocks
+    * are freed leaves nothing, and the other is held to account for what it
+    * holds, under its own stack. */
+   enum { SAMPLED = 256, SAMPLED_BYTES = 64 << 10 };
+   static void *sample_kept[SAMPLED], *sample_gone[SAMPLED];
+   struct ps5_heap_sample_group sample_groups[4];
+   struct ps5_heap_sample_totals sample_totals;
+   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0 && sample_totals.samples == 0, "heap: nothing is sampled until asked");
+   check(ps5_heap_sample_start(4096), "heap: the sampling starts");
+   for (unsigned i = 0; i < SAMPLED; i++) {
+      sample_kept[i] = sample_site_kept(SAMPLED_BYTES);
+      sample_gone[i] = sample_site_gone(SAMPLED_BYTES);
+   }
+   unsigned sample_got = ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
+   check(sample_got == 2 && sample_totals.groups == 2 && sample_totals.samples == 2 * SAMPLED && sample_totals.dropped == 0,
+         "heap: two places that allocate are two stacks");
+   for (unsigned i = 0; i < SAMPLED; i++)
+      __wrap_free(sample_gone[i]);
+   sample_got = ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
+   const size_t sample_held = (size_t)SAMPLED * SAMPLED_BYTES;
+   check(sample_got == 1 && sample_groups[0].samples == SAMPLED && sample_groups[0].depth >= 2 && sample_groups[0].bytes == sample_totals.bytes &&
+            sample_totals.bytes >= sample_held && sample_totals.bytes < sample_held + sample_held / 8,
+         "heap: the sample holds what is live, under the stack that asked for it");
+   sample_kept[0] = __wrap_realloc(sample_kept[0], (size_t)1 << 20);
+   ps5_heap_sample_groups(sample_groups, 4, &sample_totals);
+   check(sample_totals.bytes >= sample_held - SAMPLED_BYTES + ((size_t)1 << 20) && sample_totals.bytes < sample_held + ((size_t)1 << 20) + sample_held / 8,
+         "heap: a block that grew is sampled at its new size");
+   for (unsigned i = 0; i < SAMPLED; i++)
+      __wrap_free(sample_kept[i]);
+   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0 && sample_totals.bytes == 0 && sample_totals.samples == 0,
+         "heap: a freed block leaves the sample");
+   ps5_heap_sample_stop();
+   void *sample_after = sample_site_kept(SAMPLED_BYTES);
+   check(ps5_heap_sample_groups(sample_groups, 4, &sample_totals) == 0, "heap: nothing is sampled once stopped");
+   __wrap_free(sample_after);
+   host_direct_piece_limit(0);
 
    /* libc's blocks stay libc's. */
    char *foreign = strdup("libc's own");

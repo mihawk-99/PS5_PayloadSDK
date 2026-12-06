@@ -23,6 +23,10 @@ void host_fail(int call, int nth);
 void host_payload_mode(bool on);
 /* Direct-memory allocations outstanding. */
 long long host_direct_allocations(void);
+#include <stddef.h>
+/* No piece of direct memory longer than this is found or given, as in a
+ * fragmented pool (0: no limit). */
+void host_direct_piece_limit(size_t bytes);
 /* What sceKernelDebugOutText has written, as one string. */
 void host_klog_text(char *out, unsigned long size);
 

@@ -100,6 +100,60 @@ size_t ps5_heap_usable_size(const void *pointer);
 /* Whether a pointer is the heap's. */
 bool ps5_heap_owns(const void *pointer);
 
+/* Blocks of `bytes` or more are served from arenas of their own (0, the
+ * default: from the thread's arena, like the rest). An arena gives a segment
+ * back only when nothing is left in it, so a small block that stays holds
+ * the room of every large one freed beside it: a title that let go of 300 MiB
+ * of shader modules kept 730 MiB mapped for 368 MiB in use. Apart, the large
+ * blocks' segments empty when they go. Blocks made before the call stay
+ * where they are. */
+#define PS5_HEAP_LARGE 1
+void ps5_heap_large_from(size_t bytes);
+
+/* Which code holds the heap's blocks. One block in each `every` bytes handed
+ * out is recorded with the stack that asked for it, and forgotten when it is
+ * freed: what is recorded at a moment is a sample of what is live at that
+ * moment, each record standing for the bytes handed out since the one
+ * before. The stack is the chain of frame pointers within the thread's own
+ * stack, so code built without them shortens it. Off until started; a free
+ * then costs a look at up to eight words. */
+#define PS5_HEAP_SAMPLE 1
+#define PS5_HEAP_SAMPLE_DEPTH 20
+
+/* The live records of one stack. */
+struct ps5_heap_sample_group {
+   /* The bytes its records stand for, and how many they are. */
+   size_t bytes;
+   unsigned samples;
+   /* When its oldest and newest live records were made, in seconds from the
+    * start of the sampling. */
+   unsigned first_second, last_second;
+   /* Return addresses, the innermost first. */
+   unsigned depth;
+   uintptr_t pcs[PS5_HEAP_SAMPLE_DEPTH];
+};
+
+struct ps5_heap_sample_totals {
+   size_t every;
+   /* Every live record, grouped or not. */
+   size_t bytes;
+   unsigned samples;
+   /* The stacks told apart; records past the table of them are counted in
+    * the totals alone. */
+   unsigned groups;
+   /* Blocks that should have been recorded and found no room. */
+   unsigned long long dropped;
+   unsigned seconds;
+};
+
+/* false when the tables cannot be had. Starting again forgets what was
+ * recorded. */
+bool ps5_heap_sample_start(size_t every);
+void ps5_heap_sample_stop(void);
+/* The `most` largest groups, the largest first; how many were written. */
+unsigned ps5_heap_sample_groups(struct ps5_heap_sample_group *groups, unsigned most,
+                                struct ps5_heap_sample_totals *totals);
+
 #ifdef __cplusplus
 }
 #endif
